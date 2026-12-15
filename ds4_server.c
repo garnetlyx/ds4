@@ -6998,6 +6998,7 @@ static bool http_response(int fd, bool enable_cors, int code, const char *type, 
                          code == 204 ? "No Content" :
                          code == 400 ? "Bad Request" :
                          code == 404 ? "Not Found" :
+                         code == 401 ? "Unauthorized" :
                          code == 409 ? "Conflict" :
                          code == 500 ? "Internal Server Error" : "Error";
     const size_t body_len = body ? strlen(body) : 0;
@@ -7027,6 +7028,13 @@ static bool http_error(int fd, bool enable_cors, int code, const char *msg) {
     bool ok = http_response(fd, enable_cors, code, "application/json", b.ptr);
     buf_free(&b);
     return ok;
+}
+
+static bool http_error_unauthorized(int fd, bool enable_cors) {
+    const char *body =
+        "{\"error\":{\"message\":\"Invalid API key\","
+        "\"type\":\"authentication_error\",\"code\":\"invalid_api_key\"}}\n";
+    return http_response(fd, enable_cors, 401, "application/json", body);
 }
 
 static const char *context_length_error_param(const request *r) {
@@ -10243,6 +10251,9 @@ struct server {
     server_image_cache image_cache; /* Protected by inference_mu. */
     bool disable_exact_dsml_tool_replay;
     bool enable_cors;
+    /* SHA-1 hex digest of the API key from --api-key-env; empty means auth is
+     * off, otherwise fixed-length digests keep key comparison timing-free. */
+    char api_key_digest[41];
     pthread_mutex_t tool_mu;
     pthread_mutex_t kv_mu;
     pthread_mutex_t inference_mu;
@@ -15086,6 +15097,7 @@ static void *slot_worker_main(void *arg) {
 typedef struct {
     char method[8];
     char path[256];
+    char authorization[512];
     char *body;
     size_t body_len;
 } http_request;
@@ -15105,21 +15117,36 @@ static ssize_t header_end(const char *p, size_t n) {
     return -1;
 }
 
-static long content_length(const char *h, size_t n) {
+/* First value of header `name`, trimmed; false when absent, empty, or too
+ * long for `out`. */
+static bool header_value(const char *h, size_t n, const char *name,
+                         char *out, size_t out_size) {
+    const size_t name_len = strlen(name);
     const char *p = h, *end = h + n;
     while (p < end) {
         const char *line = p;
         while (p < end && *p != '\n') p++;
         size_t len = (size_t)(p - line);
-        if (len && line[len - 1] == '\r') len--;
-        if (len >= 15 && strncasecmp(line, "Content-Length:", 15) == 0) {
-            const char *v = line + 15;
-            while (v < line + len && isspace((unsigned char)*v)) v++;
-            return strtol(v, NULL, 10);
-        }
         if (p < end) p++;
+        if (len && line[len - 1] == '\r') len--;
+        if (len <= name_len || strncasecmp(line, name, name_len) != 0 ||
+            line[name_len] != ':') continue;
+        const char *v = line + name_len + 1, *vend = line + len;
+        while (v < vend && isspace((unsigned char)*v)) v++;
+        while (vend > v && isspace((unsigned char)vend[-1])) vend--;
+        const size_t vlen = (size_t)(vend - v);
+        if (!vlen || vlen >= out_size) return false;
+        memcpy(out, v, vlen);
+        out[vlen] = '\0';
+        return true;
     }
-    return 0;
+    return false;
+}
+
+static long content_length(const char *h, size_t n) {
+    char v[32];
+    if (!header_value(h, n, "Content-Length", v, sizeof(v))) return 0;
+    return strtol(v, NULL, 10);
 }
 
 static bool read_http_request(int fd, http_request *r) {
@@ -15151,6 +15178,9 @@ static bool read_http_request(int fd, http_request *r) {
 
     long clen = content_length(b.ptr, (size_t)hend);
     if (clen < 0 || (size_t)clen > max_body) goto fail;
+    if (!header_value(b.ptr, (size_t)hend, "Authorization",
+                      r->authorization, sizeof(r->authorization)))
+        r->authorization[0] = '\0';
     while (b.len < (size_t)hend + (size_t)clen) {
         char tmp[8192];
         ssize_t n = recv(fd, tmp, sizeof(tmp), 0);
@@ -15257,6 +15287,46 @@ static bool send_models(server *s, int fd) {
     }
     buf_puts(&b, "]}\n");
     bool ok = http_response(fd, s->enable_cors, 200, "application/json", b.ptr);
+    buf_free(&b);
+    return ok;
+}
+
+/* The CORS preflight and the liveness probe must work without credentials:
+ * browsers negotiate CORS before sending headers, and discovery probes /health
+ * with no key.  Every other route requires the configured bearer key. */
+static bool route_is_public(const http_request *r) {
+    return !strcmp(r->method, "OPTIONS") ||
+           (!strcmp(r->method, "GET") && !strcmp(r->path, "/health"));
+}
+
+/* Startup resolves --api-key-env to its digest; the key itself is not kept. */
+static bool api_key_digest_from_env(const char *name, char out[41]) {
+    const char *key = getenv(name);
+    if (!key || !key[0]) return false;
+    ds4_kvstore_sha1_bytes_hex(key, strlen(key), out);
+    return true;
+}
+
+static bool request_authorized(const server *s, const http_request *r) {
+    if (!s->api_key_digest[0] || route_is_public(r)) return true;
+    const char *token = r->authorization;
+    if (strncasecmp(token, "Bearer ", 7) != 0) return false;
+    token += 7;
+    if (!token[0] || strchr(token, ' ')) return false;
+    char got[41];
+    ds4_kvstore_sha1_bytes_hex(token, strlen(token), got);
+    unsigned char diff = 0;
+    for (int i = 0; i < 40; i++)
+        diff |= (unsigned char)(s->api_key_digest[i] ^ got[i]);
+    return diff == 0;
+}
+
+static bool send_health(int fd, bool enable_cors, const char *model_id) {
+    buf b = {0};
+    buf_puts(&b, "{\"status\":\"ok\",\"model\":");
+    json_escape(&b, model_id);
+    buf_putc(&b, '}');
+    bool ok = http_response(fd, enable_cors, 200, "application/json", b.ptr);
     buf_free(&b);
     return ok;
 }
@@ -15378,6 +15448,17 @@ static void *client_main(void *arg) {
 
     if (!strcmp(hr.method, "OPTIONS")) {
         http_response(fd, s->enable_cors, 204, NULL, "");
+        http_request_free(&hr);
+        goto done;
+    }
+    if (!request_authorized(s, &hr)) {
+        http_error_unauthorized(fd, s->enable_cors);
+        http_request_free(&hr);
+        goto done;
+    }
+
+    if (!strcmp(hr.method, "GET") && !strcmp(hr.path, "/health")) {
+        send_health(fd, s->enable_cors, server_model_id_from_engine(s->engine));
         http_request_free(&hr);
         goto done;
     }
@@ -15521,6 +15602,7 @@ typedef struct {
     bool disable_exact_dsml_tool_replay;
     int tool_memory_max_ids;
     bool enable_cors;
+    char api_key_digest[41];
     int batched_sessions;
     int mixed_prefill_quantum;
 } server_config;
@@ -15760,6 +15842,13 @@ static server_config parse_options(int argc, char **argv) {
             c.port = parse_int_arg(need_arg(&i, argc, argv, arg), arg);
         } else if (!strcmp(arg, "--cors")) {
             c.enable_cors = true;
+        } else if (!strcmp(arg, "--api-key-env")) {
+            const char *name = need_arg(&i, argc, argv, arg);
+            if (!api_key_digest_from_env(name, c.api_key_digest)) {
+                server_log(DS4_LOG_DEFAULT,
+                           "ds4-server: --api-key-env %s is unset or empty", name);
+                exit(2);
+            }
         } else if (!strcmp(arg, "--trace")) {
             c.trace_path = need_arg(&i, argc, argv, arg);
         } else if (!strcmp(arg, "--batched-session")) {
@@ -16045,6 +16134,7 @@ int main(int argc, char **argv) {
     s.disable_exact_dsml_tool_replay = cfg.disable_exact_dsml_tool_replay;
     s.tool_mem.max_entries = cfg.tool_memory_max_ids;
     s.enable_cors = cfg.enable_cors;
+    memcpy(s.api_key_digest, cfg.api_key_digest, sizeof(s.api_key_digest));
     s.slots = xmalloc((size_t)slot_count * sizeof(*s.slots));
     memset(s.slots, 0, (size_t)slot_count * sizeof(*s.slots));
     if (s.batched_mode) {
@@ -16162,6 +16252,8 @@ int main(int argc, char **argv) {
     }
     g_listen_fd = lfd;
     server_log(DS4_LOG_DEFAULT, "ds4-server: listening on http://%s:%d", cfg.host, cfg.port);
+    if (s.api_key_digest[0])
+        server_log(DS4_LOG_DEFAULT, "ds4-server: API key authentication enabled; /health remains public");
 
     while (!g_stop_requested) {
         int fd = accept(lfd, NULL, NULL);
@@ -17282,6 +17374,108 @@ static void test_cors_sse_headers(void) {
     TEST_ASSERT(strstr(out, "Content-Type: text/event-stream") != NULL);
     TEST_ASSERT(strstr(out, "Access-Control-Allow-Origin: *") != NULL);
 
+    free(out);
+    close(sv[0]);
+    close(sv[1]);
+}
+
+static http_request test_http_request(const char *method, const char *path,
+                                      const char *authorization) {
+    http_request r = {0};
+    snprintf(r.method, sizeof(r.method), "%s", method);
+    snprintf(r.path, sizeof(r.path), "%s", path);
+    if (authorization)
+        snprintf(r.authorization, sizeof(r.authorization), "%s", authorization);
+    return r;
+}
+
+static void test_health_endpoint_is_public_json(void) {
+    int sv[2];
+    TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    if (sv[0] < 0 || sv[1] < 0) return;
+
+    TEST_ASSERT(send_health(sv[0], true, "deepseek-v4.1-flash"));
+    shutdown(sv[0], SHUT_WR);
+    char *out = read_socket_text(sv[1]);
+    TEST_ASSERT(strstr(out, "HTTP/1.1 200 OK") != NULL);
+    TEST_ASSERT(strstr(out, "Content-Type: application/json") != NULL);
+    TEST_ASSERT(strstr(out, "Access-Control-Allow-Origin: *") != NULL);
+    TEST_ASSERT(strstr(out, "\r\n\r\n{\"status\":\"ok\",\"model\":\"deepseek-v4.1-flash\"}") != NULL);
+    free(out);
+    close(sv[0]);
+    close(sv[1]);
+}
+
+static void test_api_key_auth_guard(void) {
+    char digest[41];
+    TEST_ASSERT(!api_key_digest_from_env("DS4_TEST_API_KEY_UNSET", digest));
+    setenv("DS4_TEST_API_KEY", "", 1);
+    TEST_ASSERT(!api_key_digest_from_env("DS4_TEST_API_KEY", digest));
+    setenv("DS4_TEST_API_KEY", "test-key", 1);
+    TEST_ASSERT(api_key_digest_from_env("DS4_TEST_API_KEY", digest));
+    unsetenv("DS4_TEST_API_KEY");
+
+    server s = {0};
+    http_request chat = test_http_request("POST", "/v1/chat/completions", NULL);
+    /* Without --api-key-env every route stays open. */
+    TEST_ASSERT(request_authorized(&s, &chat));
+
+    memcpy(s.api_key_digest, digest, sizeof(s.api_key_digest));
+    TEST_ASSERT(!request_authorized(&s, &chat));
+    http_request wrong = test_http_request("POST", "/v1/chat/completions",
+                                           "Bearer wrong-key");
+    TEST_ASSERT(!request_authorized(&s, &wrong));
+    http_request basic = test_http_request("POST", "/v1/chat/completions",
+                                           "Basic test-key");
+    TEST_ASSERT(!request_authorized(&s, &basic));
+    http_request right = test_http_request("POST", "/v1/chat/completions",
+                                           "Bearer test-key");
+    TEST_ASSERT(request_authorized(&s, &right));
+    http_request models = test_http_request("GET", "/v1/models", NULL);
+    TEST_ASSERT(!request_authorized(&s, &models));
+    http_request health = test_http_request("GET", "/health", NULL);
+    TEST_ASSERT(request_authorized(&s, &health));
+    http_request options = test_http_request("OPTIONS", "/v1/chat/completions", NULL);
+    TEST_ASSERT(request_authorized(&s, &options));
+}
+
+static void test_read_http_request_extracts_authorization(void) {
+    int sv[2];
+    TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    if (sv[0] < 0 || sv[1] < 0) return;
+
+    const char *raw =
+        "POST /v1/chat/completions HTTP/1.1\r\n"
+        "Host: localhost\r\n"
+        "authorization: Bearer test-key\r\n"
+        "Content-Length: 2\r\n"
+        "\r\n"
+        "{}";
+    TEST_ASSERT(send_all(sv[0], raw, strlen(raw)));
+    shutdown(sv[0], SHUT_WR);
+    http_request r = {0};
+    TEST_ASSERT(read_http_request(sv[1], &r));
+    TEST_ASSERT(!strcmp(r.method, "POST"));
+    TEST_ASSERT(!strcmp(r.authorization, "Bearer test-key"));
+    TEST_ASSERT(!strcmp(r.body, "{}") && r.body_len == 2);
+    http_request_free(&r);
+    close(sv[0]);
+    close(sv[1]);
+}
+
+static void test_api_key_unauthorized_response(void) {
+    int sv[2];
+    TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    if (sv[0] < 0 || sv[1] < 0) return;
+
+    TEST_ASSERT(http_error_unauthorized(sv[0], true));
+    shutdown(sv[0], SHUT_WR);
+    char *out = read_socket_text(sv[1]);
+    TEST_ASSERT(strstr(out, "HTTP/1.1 401 Unauthorized") != NULL);
+    TEST_ASSERT(strstr(out, "Content-Type: application/json") != NULL);
+    TEST_ASSERT(strstr(out, "Access-Control-Allow-Origin: *") != NULL);
+    TEST_ASSERT(strstr(out, "\"type\":\"authentication_error\"") != NULL);
+    TEST_ASSERT(strstr(out, "\"code\":\"invalid_api_key\"") != NULL);
     free(out);
     close(sv[0]);
     close(sv[1]);
@@ -23145,6 +23339,10 @@ static void ds4_server_unit_tests_run(void) {
     test_cors_headers_are_opt_in();
     test_cors_preflight_response_is_no_content();
     test_cors_sse_headers();
+    test_health_endpoint_is_public_json();
+    test_api_key_auth_guard();
+    test_read_http_request_extracts_authorization();
+    test_api_key_unauthorized_response();
     test_anthropic_live_stream_sends_incremental_blocks();
     test_anthropic_stream_reroutes_second_reasoning_pass();
     test_anthropic_usage_reports_cache_details();
